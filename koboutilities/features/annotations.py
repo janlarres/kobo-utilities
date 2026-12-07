@@ -296,6 +296,30 @@ def _make_backup_path(
     return backup_file
 
 
+def _backup_markup_files(
+    device: KoboDevice,
+    annotations: list[dict[str, Any]],
+    backup_dir: str,
+) -> int:
+    """Copy SVG and JPG files for markup (stylus drawing) annotations."""
+    markups_dir = cast(
+        "str", device.driver.normalize_path(device.path + ".kobo/markups/")
+    )
+    copied = 0
+    for annot in annotations:
+        if annot.get("type") != "markup":
+            continue
+        bookmark_id = annot["bookmark_id"]
+        for ext in (".svg", ".jpg"):
+            src = os.path.join(markups_dir, bookmark_id + ext)
+            if os.path.exists(src):
+                dst = os.path.join(backup_dir, bookmark_id + ext)
+                shutil.copyfile(src, dst)
+                debug("copied markup file '%s'" % (dst))
+                copied += 1
+    return copied
+
+
 def _backup_annotation_files(device: KoboDevice, books: list[Book], dest_path: str):
     annotations_found = 0
     no_annotations = 0
@@ -335,6 +359,7 @@ def _backup_annotation_files(device: KoboDevice, books: list[Book], dest_path: s
                     device, dest_path, relative_path, ".json"
                 )
                 _save_annotations_as_json(annots, book.title, backup_file)
+                _backup_markup_files(device, annots, os.path.dirname(backup_file))
                 annotations_found += 1
             else:
                 no_annotations += 1
