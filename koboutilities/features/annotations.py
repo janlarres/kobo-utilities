@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from calibre.ebooks.metadata import authors_to_string
 from calibre.gui2 import choose_dir, error_dialog, info_dialog
 from calibre.gui2.dialogs.message_box import ViewLog
+from calibre.utils.filenames import sanitize_file_name
 from qt.core import (
     QDialogButtonBox,
     QGridLayout,
@@ -370,6 +371,88 @@ def _backup_annotation_files(device: KoboDevice, books: list[Book], dest_path: s
     )
 
     return (annotations_found, no_annotations, count_books)
+
+
+def backup_all_annotation_files(
+    device: KoboDevice,
+    gui: ui.Main,
+    dispatcher: Dispatcher,
+    load_resources: LoadResources,
+) -> None:
+    """Export annotations for all books on the device, including
+    books not in the Calibre library."""
+    del dispatcher, load_resources
+
+    dlg = BackupAnnotationsOptionsDialog(gui)
+    dlg.exec()
+    if dlg.result() != dlg.DialogCode.Accepted:
+        return
+
+    dest_path = dlg.dest_path()
+    annotations_found, count_books = _backup_all_annotation_files(device, dest_path)
+    result_message = _(
+        "Annotations backup summary (all device books):\n"
+        "\tBooks with annotations={0}\n"
+        "\tTotal books scanned={1}"
+    ).format(annotations_found, count_books)
+    info_dialog(
+        gui,
+        _("Kobo Utilities") + _(" - Annotations backup"),
+        result_message,
+        show=True,
+    )
+
+
+def _backup_all_annotation_files(device: KoboDevice, dest_path: str) -> tuple[int, int]:
+    """Scan the device database for all books with annotations
+    and export them, regardless of Calibre library presence."""
+    all_books_query = (
+        "SELECT c.ContentID, c.Title, c.Attribution,"
+        " COUNT(b.BookmarkID) as cnt"
+        " FROM content c"
+        " JOIN Bookmark b ON b.VolumeID = c.ContentID"
+        " AND NOT b.Hidden"
+        " WHERE c.ContentType = 6"
+        " GROUP BY c.ContentID"
+    )
+
+    annotations_found = 0
+    count_books = 0
+
+    with utils.device_database_connection(device, use_row_factory=True) as connection:
+        cursor = connection.cursor()
+        cursor.execute(all_books_query)
+        books_with_annotations = list(cursor)
+
+    for row in books_with_annotations:
+        count_books += 1
+        content_id = row["ContentID"]
+        title = row["Title"] or "(unknown)"
+        author = row["Attribution"] or "(unknown)"
+
+        debug(
+            "backup_all: title='%s' author='%s' contentID='%s'"
+            % (title, author, content_id)
+        )
+
+        annots = _get_annotations_from_db(device, content_id)
+        if not annots:
+            continue
+
+        safe_title = sanitize_file_name(title)[:100]
+        safe_author = sanitize_file_name(author)[:50]
+        relative_path = os.path.join(safe_author, safe_title + ".json")
+        backup_file = _make_backup_path(device, dest_path, relative_path, "")
+        _save_annotations_as_json(annots, title, backup_file)
+        _backup_markup_files(device, annots, os.path.dirname(backup_file))
+        annotations_found += 1
+
+    debug(
+        "Backup all summary: annotations_found=%d, Total=%d"
+        % (annotations_found, count_books)
+    )
+
+    return (annotations_found, count_books)
 
 
 class BackupAnnotationsOptionsDialog(PluginDialog):
