@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from calibre.ebooks.metadata import authors_to_string
 from calibre.gui2 import choose_dir, error_dialog, info_dialog
 from calibre.gui2.dialogs.message_box import ViewLog
+from calibre.utils.filenames import sanitize_file_name
 from qt.core import (
     QDialogButtonBox,
     QGridLayout,
@@ -179,16 +181,15 @@ def backup_annotation_files(
         ]
 
     debug("dest_path=", dest_path)
-    annotations_found, no_annotations, kepubs, count_books = _backup_annotation_files(
+    annotations_found, no_annotations, count_books = _backup_annotation_files(
         device, books, dest_path
     )
     result_message = _(
         "Annotations backup summary:\n"
         "\tBooks with annotations={0}\n"
         "\tBooks without annotations={1}\n"
-        "\tKobo epubs={2}\n"
-        "\tTotal books={3}"
-    ).format(annotations_found, no_annotations, kepubs, count_books)
+        "\tTotal books={2}"
+    ).format(annotations_found, no_annotations, count_books)
     info_dialog(
         gui,
         _("Kobo Utilities") + _(" - Annotations backup"),
@@ -197,14 +198,135 @@ def backup_annotation_files(
     )
 
 
+def _get_annotations_from_db(
+    device: KoboDevice, content_id: str
+) -> list[dict[str, Any]]:
+    """Read annotations from the device SQLite database."""
+    bookmark_query = (
+        "SELECT BookmarkID, ContentID,"
+        " StartContainerPath, StartContainerChildIndex, StartOffset,"
+        " EndContainerPath, EndContainerChildIndex, EndOffset,"
+        " Text, Annotation, Type, Color,"
+        " DateCreated, DateModified, ChapterProgress"
+        " FROM Bookmark"
+        " WHERE NOT Hidden AND VolumeID = ?"
+        " ORDER BY ChapterProgress"
+    )
+    chapter_query = (
+        "SELECT ContentID, Title, VolumeIndex"
+        " FROM content"
+        " WHERE ContentType = 899 AND BookID = ?"
+        " ORDER BY VolumeIndex"
+    )
+
+    with utils.device_database_connection(device, use_row_factory=True) as connection:
+        cursor = connection.cursor()
+
+        chapter_map: dict[str, dict[str, Any]] = {}
+        cursor.execute(chapter_query, (content_id,))
+        for row in cursor:
+            ch_id = row["ContentID"]
+            base, sep, suffix = ch_id.rpartition("-")
+            stripped = base if sep and suffix.isdigit() else ch_id
+            chapter_map[stripped] = {
+                "title": row["Title"],
+                "index": row["VolumeIndex"],
+            }
+
+        annotations: list[dict[str, Any]] = []
+        cursor.execute(bookmark_query, (content_id,))
+        for row in cursor:
+            bm_content_id = row["ContentID"]
+            chapter = chapter_map.get(bm_content_id, {})
+
+            _, sep, epub_section = bm_content_id.partition("!!")
+            if not sep:
+                epub_section = None
+
+            annotations.append(
+                {
+                    "bookmark_id": row["BookmarkID"],
+                    "epub_section": epub_section,
+                    "start_path": row["StartContainerPath"],
+                    "start_child_index": row["StartContainerChildIndex"],
+                    "start_offset": row["StartOffset"],
+                    "end_path": row["EndContainerPath"],
+                    "end_child_index": row["EndContainerChildIndex"],
+                    "end_offset": row["EndOffset"],
+                    "text": row["Text"],
+                    "annotation": row["Annotation"],
+                    "type": row["Type"],
+                    "color": row["Color"],
+                    "date_created": row["DateCreated"],
+                    "date_modified": row["DateModified"],
+                    "chapter_progress": row["ChapterProgress"],
+                    "chapter_title": chapter.get("title"),
+                    "chapter_index": chapter.get("index"),
+                }
+            )
+
+    return annotations
+
+
+def _save_annotations_as_json(
+    annotations: list[dict[str, Any]],
+    book_title: str,
+    backup_file: str,
+) -> None:
+    """Save annotations as a JSON file."""
+    data = {
+        "title": book_title,
+        "annotation_count": len(annotations),
+        "annotations": annotations,
+    }
+    with open(backup_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    debug("saved %d annotations to '%s'" % (len(annotations), backup_file))
+
+
+def _make_backup_path(
+    device: KoboDevice, dest_path: str, relative_path: str, ext: str
+) -> str:
+    """Build backup file path and create parent directories."""
+    backup_file = cast(
+        "str",
+        device.driver.normalize_path(os.path.join(dest_path, relative_path + ext)),
+    )
+    debug("backup_file='%s'" % (backup_file))
+    os.makedirs(os.path.dirname(backup_file), exist_ok=True)
+    return backup_file
+
+
+def _backup_markup_files(
+    device: KoboDevice,
+    annotations: list[dict[str, Any]],
+    backup_dir: str,
+) -> int:
+    """Copy SVG and JPG files for markup (stylus drawing) annotations."""
+    markups_dir = cast(
+        "str", device.driver.normalize_path(device.path + ".kobo/markups/")
+    )
+    copied = 0
+    for annot in annotations:
+        if annot.get("type") != "markup":
+            continue
+        bookmark_id = annot["bookmark_id"]
+        for ext in (".svg", ".jpg"):
+            src = os.path.join(markups_dir, bookmark_id + ext)
+            if os.path.exists(src):
+                dst = os.path.join(backup_dir, bookmark_id + ext)
+                shutil.copyfile(src, dst)
+                debug("copied markup file '%s'" % (dst))
+                copied += 1
+    return copied
+
+
 def _backup_annotation_files(device: KoboDevice, books: list[Book], dest_path: str):
     annotations_found = 0
-    kepubs = 0
     no_annotations = 0
     count_books = 0
 
-    debug("self.device.path='%s'" % (device.path))
-    kepub_dir = cast("str", device.driver.normalize_path(".kobo/kepub/"))
+    debug("device.path='%s'" % (device.path))
     annotations_dir = cast(
         "str",
         device.driver.normalize_path(device.path + "Digital Editions/Annotations/"),
@@ -216,42 +338,121 @@ def _backup_annotation_files(device: KoboDevice, books: list[Book], dest_path: s
 
         for book_path in cast("list[str]", book.paths):
             relative_path = book_path.replace(device.path, "")
+            debug("title='%s' book_path='%s'" % (book.title, book_path))
+
             annotation_file = device.driver.normalize_path(
                 annotations_dir + relative_path + annotations_ext
             )
             assert annotation_file is not None
-            debug(
-                "kepub title='%s' annotation_file='%s'" % (book.title, annotation_file)
-            )
-            if relative_path.startswith(kepub_dir):
-                debug("kepub title='%s' book_path='%s'" % (book.title, book_path))
-                kepubs += 1
-            elif os.path.exists(annotation_file):
-                debug("book_path='%s'" % (book_path))
-                backup_file = device.driver.normalize_path(
-                    dest_path + "/" + relative_path + annotations_ext
+            if os.path.exists(annotation_file):
+                backup_file = _make_backup_path(
+                    device, dest_path, relative_path, annotations_ext
                 )
-                assert backup_file is not None
-                debug("backup_file='%s'" % (backup_file))
-                d, p = os.path.splitdrive(backup_file)
-                debug("d='%s' p='%s'" % (d, p))
-                backup_path = os.path.dirname(str(backup_file))
-                try:
-                    os.makedirs(backup_path)
-                except OSError:
-                    debug("path exists: backup_path='%s'" % (backup_path))
                 shutil.copyfile(annotation_file, backup_file)
                 annotations_found += 1
+                continue
+
+            content_id = utils.contentid_from_path(device, book_path, BOOK_CONTENTTYPE)
+            debug("title='%s' contentID='%s'" % (book.title, content_id))
+            annots = _get_annotations_from_db(device, content_id)
+            if annots:
+                backup_file = _make_backup_path(
+                    device, dest_path, relative_path, ".json"
+                )
+                _save_annotations_as_json(annots, book.title, backup_file)
+                _backup_markup_files(device, annots, os.path.dirname(backup_file))
+                annotations_found += 1
             else:
-                debug("book_path='%s'" % (book_path))
                 no_annotations += 1
 
     debug(
-        "Backup summary: annotations_found=%d, no_annotations=%d, kepubs=%d Total=%d"
-        % (annotations_found, no_annotations, kepubs, count_books)
+        "Backup summary: annotations_found=%d, no_annotations=%d, Total=%d"
+        % (annotations_found, no_annotations, count_books)
     )
 
-    return (annotations_found, no_annotations, kepubs, count_books)
+    return (annotations_found, no_annotations, count_books)
+
+
+def backup_all_annotation_files(
+    device: KoboDevice,
+    gui: ui.Main,
+    dispatcher: Dispatcher,
+    load_resources: LoadResources,
+) -> None:
+    """Export annotations for all books on the device, including
+    books not in the Calibre library."""
+    del dispatcher, load_resources
+
+    dlg = BackupAnnotationsOptionsDialog(gui)
+    dlg.exec()
+    if dlg.result() != dlg.DialogCode.Accepted:
+        return
+
+    dest_path = dlg.dest_path()
+    annotations_found, count_books = _backup_all_annotation_files(device, dest_path)
+    result_message = _(
+        "Annotations backup summary (all device books):\n"
+        "\tBooks with annotations={0}\n"
+        "\tTotal books scanned={1}"
+    ).format(annotations_found, count_books)
+    info_dialog(
+        gui,
+        _("Kobo Utilities") + _(" - Annotations backup"),
+        result_message,
+        show=True,
+    )
+
+
+def _backup_all_annotation_files(device: KoboDevice, dest_path: str) -> tuple[int, int]:
+    """Scan the device database for all books with annotations
+    and export them, regardless of Calibre library presence."""
+    all_books_query = (
+        "SELECT c.ContentID, c.Title, c.Attribution,"
+        " COUNT(b.BookmarkID) as cnt"
+        " FROM content c"
+        " JOIN Bookmark b ON b.VolumeID = c.ContentID"
+        " AND NOT b.Hidden"
+        " WHERE c.ContentType = 6"
+        " GROUP BY c.ContentID"
+    )
+
+    annotations_found = 0
+    count_books = 0
+
+    with utils.device_database_connection(device, use_row_factory=True) as connection:
+        cursor = connection.cursor()
+        cursor.execute(all_books_query)
+        books_with_annotations = list(cursor)
+
+    for row in books_with_annotations:
+        count_books += 1
+        content_id = row["ContentID"]
+        title = row["Title"] or "(unknown)"
+        author = row["Attribution"] or "(unknown)"
+
+        debug(
+            "backup_all: title='%s' author='%s' contentID='%s'"
+            % (title, author, content_id)
+        )
+
+        annots = _get_annotations_from_db(device, content_id)
+        if not annots:
+            continue
+
+        safe_title = sanitize_file_name(title)[:100]
+        safe_author = sanitize_file_name(author)[:50]
+        relative_path = os.path.join(safe_author, safe_title + ".json")
+        backup_file = _make_backup_path(device, dest_path, relative_path, "")
+        _save_annotations_as_json(annots, title, backup_file)
+        _backup_markup_files(device, annots, os.path.dirname(backup_file))
+        annotations_found += 1
+
+    debug(
+        "Backup all summary: annotations_found=%d, Total=%d"
+        % (annotations_found, count_books)
+    )
+
+    return (annotations_found, count_books)
 
 
 class BackupAnnotationsOptionsDialog(PluginDialog):

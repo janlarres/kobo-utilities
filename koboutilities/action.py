@@ -469,6 +469,14 @@ class KoboUtilitiesAction(InterfaceAction):
             )
             self.create_menu_item_ex(
                 self.menu,
+                _("Back up all device annotations"),
+                unique_name="Back up all device annotations",
+                shortcut_name=_("Back up all device annotations"),
+                triggered=menu_wrapper(ku_annotations.backup_all_annotation_files),
+                is_library_action=True,
+            )
+            self.create_menu_item_ex(
+                self.menu,
                 _("Remove EPUB annotation files"),
                 unique_name="Remove EPUB annotation files",
                 shortcut_name=_("Remove EPUB annotation files"),
